@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>10G 回線の実効速度</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f9f9f9; --card: #fff; --fg: #191919; --muted: #666; --border: #e4e4e4; --band: rgba(0, 0, 0, .06); --c1: #257de0; --c2: #f47230; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0b0b0b; --card: #191919; --fg: #efefef; --muted: #9c9c9c; --border: #2e2e2e; --band: rgba(255, 255, 255, .09); --c1: #338ced; --c2: #e76624; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.6 system-ui, -apple-system, "Hiragino Sans", sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 28px 0 8px; }
+  p { margin: 4px 0; color: var(--muted); font-size: 13px; }
+  a { color: inherit; }
+  .box { background: var(--card); border-radius: 10px; padding: 16px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 16px 12px; }
+  .p h3 { margin: 0; font-size: 12px; font-weight: 600; }
+  .p .r { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .p svg { display: block; width: 100%; height: auto; touch-action: pan-y; }
+  .p text { font-size: 9px; fill: var(--muted); }
+  .tw { overflow-x: auto; }
+  table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  th, td { padding: 4px 10px; text-align: right; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+</head>
+<body>
+<main>
+  <h1>10G 回線の実効速度</h1>
+  <p>自宅の NURO 光 10ギガから、各サービスが実際に何 Gbps 出すかを、1日6回（03・07・12・18・21・23時）測っている。どれも curl で10秒間。落としたデータは保存せずに捨てている。</p>
+  <p id="meta">読み込み中…</p>
+
+  <h2>直近7日の推移</h2>
+  <div class="box">
+    <div class="legend">
+      <span><svg width="26" height="10"><line x1="1" y1="5" x2="25" y2="5" stroke="var(--c1)" stroke-width="2"/><circle cx="13" cy="5" r="4" fill="var(--c1)"/></svg>IPv4</span>
+      <span><svg width="26" height="10"><line x1="1" y1="5" x2="25" y2="5" stroke="var(--c2)" stroke-width="2" stroke-dasharray="4 3"/><rect x="9.5" y="1.5" width="7" height="7" fill="var(--c2)"/></svg>IPv6</span>
+      <span><svg width="14" height="10"><rect width="14" height="10" fill="var(--band)"/></svg>21・23時</span>
+      <span id="yn"></span>
+    </div>
+    <div class="grid" id="g"></div>
+  </div>
+  <p>線が切れているところは、測定していない時間（Mac が停止中）か、10秒間応答が無かった回。GitHub Releases と Hugging Face は IPv6 で配信していないので、IPv6 の線も中身は IPv4。</p>
+
+  <h2>時間帯ごとの中央値（Gbps、IPv4 / IPv6）</h2>
+  <div class="box tw"><table id="t"></table></div>
+  <p>fast.com は Netflix の測定サーバーに8本同時につないだ値で、回線そのものの上限の目安。ほかはファイルを1本で落とした値（Hugging Face の8本並列だけ8本）。</p>
+</main>
+<script type="module">
+const NAMES = {
+  'fast.com|8': 'fast.com（下り）', 'fast.com-up|8': 'fast.com（上り）', 'macos|1': 'macOS の IPSW',
+  'huggingface|8': 'Hugging Face 8本並列', 'pypi|1': 'PyPI', 'ollama|1': 'Ollama', 'dockerhub|1': 'Docker Hub',
+  'github|1': 'GitHub Releases', 'huggingface|1': 'Hugging Face 1本', 'ubuntu-jaist|1': 'Ubuntu ISO（JAIST）',
+};
+const H = 36e5, GAP = 7 * H; // 測定の間隔は最長6時間。それより空いたら線をつながない
+const f = v => v == null ? '—' : v.toFixed(2);
+const median = a => { const s = a.filter(v => v != null).sort((p, q) => p - q), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null; };
+console.assert(median([3, 1, null, 2]) === 2 && median([4, 1]) === 2.5 && median([]) === null);
+
+const text = await (await fetch('speed.csv', { cache: 'no-cache' })).text();
+const runs = new Map();
+for (const line of text.trim().split('\n').slice(1)) {
+  const [ts, target, conns, bytes, , gbps, , link, ip] = line.split(',');
+  if (!ip) continue; // ip 列が無い行は 2.5GbE の頃の測定なので出さない
+  const id = ts.slice(0, 13);
+  let r = runs.get(id);
+  if (!r) runs.set(id, r = { id, t: Date.parse(id + ':00:00+09:00'), link, v: {} });
+  (r.v[target + '|' + conns] ??= [null, null])[ip === 'v4' ? 0 : 1] = +bytes > 0 ? +gbps : null; // 0 byte は応答なし
+}
+const all = [...runs.values()].sort((a, b) => a.t - b.t), last = all.at(-1);
+const label = r => `${+r.id.slice(5, 7)}/${+r.id.slice(8, 10)} ${r.id.slice(11)}時`;
+const keys = [...new Set([...Object.keys(NAMES), ...all.flatMap(r => Object.keys(r.v))])].filter(k => all.some(r => r.v[k]));
+document.getElementById('meta').innerHTML = `最終測定 ${label(last)} ／ LAN の link ${last.link} ／ ${all.length} 回分 ／ <a href="speed.csv">元データ（CSV）</a>`;
+
+// 直近7日の推移
+const rec = all.filter(r => r.t > last.t - 7 * 24 * H), t0 = rec[0].t, t1 = last.t;
+const W = 200, HT = 120, L = 16, R = 6, T = 6, B = 16;
+const ymax = Math.max(8, Math.ceil(Math.max(...rec.flatMap(r => Object.values(r.v).flat().filter(v => v != null)))));
+const x = t => t1 === t0 ? (L + W - R) / 2 : L + (W - L - R) * (t - t0) / (t1 - t0), y = v => T + (HT - T - B) * (1 - v / ymax);
+document.getElementById('yn').textContent = `縦軸は全部 0〜${ymax} Gbps`;
+let back = '';
+const mid0 = Math.ceil((t0 + 9 * H) / (24 * H)) * 24 * H - 9 * H; // t0 以降で最初の JST 0時
+for (let m = mid0, n = 0; m <= t1 + 24 * H; m += 24 * H, n++) {
+  const a = Math.max(t0, m - 3.5 * H), b = Math.min(t1, m - 0.5 * H); // 20:30〜23:30
+  if (b > a) back += `<rect x="${x(a)}" y="${T}" width="${x(b) - x(a)}" height="${HT - T - B}" fill="var(--band)"/>`;
+  if (m > t1) break;
+  const d = new Date(m + 9 * H);
+  back += `<line x1="${x(m)}" x2="${x(m)}" y1="${T}" y2="${HT - B}" stroke="var(--border)"/>`;
+  if ((t1 - t0) / (24 * H) <= 4 || n % 2 === 0) back += `<text x="${x(m)}" y="${HT - 4}" text-anchor="middle">${d.getUTCMonth() + 1}/${d.getUTCDate()}</text>`;
+}
+back += [0, ymax / 2, ymax].map(v => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--border)"/><text x="${L - 4}" y="${y(v) + 3}" text-anchor="end">${v}</text>`).join('');
+const draw = (k, s) => {
+  const P = rec.map((r, i) => ({ i, t: r.t, v: r.v[k]?.[s] })).filter(p => p.v != null);
+  let d = '', marks = '';
+  P.forEach((p, j) => {
+    const prev = j > 0 && P[j - 1].i === p.i - 1 && p.t - P[j - 1].t <= GAP, next = j < P.length - 1 && P[j + 1].i === p.i + 1 && P[j + 1].t - p.t <= GAP;
+    d += `${prev ? 'L' : 'M'}${x(p.t).toFixed(1)} ${y(p.v).toFixed(1)}`;
+    if (rec.length <= 16 || !(prev || next)) marks += s ? `<rect x="${x(p.t) - 2.5}" y="${y(p.v) - 2.5}" width="5" height="5" fill="var(--c2)"/>` : `<circle cx="${x(p.t)}" cy="${y(p.v)}" r="3" fill="var(--c1)"/>`;
+  });
+  return `<path d="${d}" fill="none" stroke="var(--c${s + 1})" stroke-width="2" stroke-linejoin="round"${s ? ' stroke-dasharray="4 3"' : ''}/>${marks}`;
+};
+const g = document.getElementById('g'), ups = [];
+for (const k of keys) {
+  const p = document.createElement('div'); p.className = 'p';
+  p.innerHTML = `<h3>${NAMES[k] ?? k.replace('|', ' ×')}</h3><div class="r"></div>
+<svg viewBox="0 0 ${W} ${HT}">${back}<line class="c" y1="${T}" y2="${HT - B}" stroke="var(--muted)" visibility="hidden"/>${draw(k, 1)}${draw(k, 0)}</svg>`;
+  const r = p.querySelector('.r'), c = p.querySelector('.c'), svg = p.querySelector('svg');
+  ups.push(run => { // run が null なら最新の値に戻す
+    const q = run ?? last, v = q.v[k] ?? [null, null];
+    r.textContent = `${run ? label(q) : '最新'}  v4 ${f(v[0])} / v6 ${f(v[1])}`;
+    c.setAttribute('visibility', run ? 'visible' : 'hidden');
+    if (run) { c.setAttribute('x1', x(run.t)); c.setAttribute('x2', x(run.t)); }
+  });
+  const pick = e => { // どの panel を触っても、全部の panel が同じ回を指す
+    const b = svg.getBoundingClientRect(), px = (e.clientX - b.left) / b.width * W;
+    const run = rec.reduce((a, q) => Math.abs(x(q.t) - px) < Math.abs(x(a.t) - px) ? q : a);
+    ups.forEach(u => u(run));
+  };
+  svg.addEventListener('pointermove', pick); svg.addEventListener('pointerdown', pick);
+  svg.addEventListener('pointerleave', () => ups.forEach(u => u(null)));
+  g.appendChild(p);
+}
+ups.forEach(u => u(null));
+
+// 時間帯ごとの中央値（全期間）
+const slots = [...new Set(all.map(r => r.id.slice(11)))].sort();
+document.getElementById('t').innerHTML = `<tr><th></th>${slots.map(s => `<th>${s}時（${all.filter(r => r.id.slice(11) === s).length}回）</th>`).join('')}</tr>` +
+  keys.map(k => `<tr><td>${NAMES[k] ?? k.replace('|', ' ×')}</td>${slots.map(s => {
+    const rs = all.filter(r => r.id.slice(11) === s);
+    return `<td>${f(median(rs.map(r => r.v[k]?.[0])))} / ${f(median(rs.map(r => r.v[k]?.[1])))}</td>`;
+  }).join('')}</tr>`).join('');
+</script>
+</body>
+</html>
