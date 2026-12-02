@@ -69,7 +69,7 @@ for (const line of text.trim().split('\n').slice(1)) {
   const id = ts.slice(0, 13);
   let r = runs.get(id);
   if (!r) runs.set(id, r = { id, t: Date.parse(id + ':00:00+09:00'), link, v: {} });
-  (r.v[target + '|' + conns] ??= [null, null])[ip === 'v4' ? 0 : 1] = +bytes > 0 ? +gbps : null; // 0 byte は応答なし
+  (r.v[target + '|' + conns] ??= [null, null])[ip === 'v4' ? 0 : 1] = +bytes > 0 && +gbps <= 10 ? +gbps : null; // 0 byte は応答なし、10G 回線で 10 超は測定エラー
 }
 const all = [...runs.values()].sort((a, b) => a.t - b.t), last = all.at(-1);
 const label = r => `${+r.id.slice(5, 7)}/${+r.id.slice(8, 10)} ${r.id.slice(11)}時`;
